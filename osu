@@ -1,0 +1,278 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Audio Latency Tester</title>
+  <style>
+    body { background: #0a0f0a; color: #00ff66; font-family: monospace; padding: 2rem; }
+    .box { border: 1px solid #00ff6644; padding: 1rem; margin: 1rem 0; width: 300px; }
+    button { background: #00ff66; color: #000; border: none; padding: 0.6rem 1.2rem; font-weight: bold; cursor: pointer; }
+    button:disabled { background: #00ff6633; color: #00ff6688; cursor: not-allowed; }
+    select { background: #0a0f0a; color: #00ff66; border: 1px solid #00ff6644; font-family: monospace; padding: 0.5rem; }
+    .controls { display: flex; flex-wrap: wrap; gap: 0.6rem; align-items: center; margin: 0.6rem 0; }
+    .sub { opacity: 0.7; font-size: 0.85em; margin-top: 0.4rem; }
+    kbd { border: 1px solid #00ff66; padding: 0.1rem 0.4rem; }
+  </style>
+</head>
+<body>
+  <h2>REPORTED BY BROWSER</h2>
+  <div class="box">Base Latency: <span id="base">--</span></div>
+  <div class="box">Output Latency: <span id="output">--</span></div>
+  <div class="box">
+    Sample Rate: <span id="rate">--</span>
+    <div class="sub" id="rateRef">Shown after start</div>
+  </div>
+
+  <h2>TAP TEST (Press <span class="keyName">Space</span> on the beep)</h2>
+  <div class="controls">
+    <label for="bpm">BPM</label>
+    <select id="bpm">
+      <option value="60">60</option>
+      <option value="80">80</option>
+      <option value="100" selected>100</option>
+      <option value="120">120</option>
+      <option value="140">140</option>
+      <option value="160">160</option>
+      <option value="180">180</option>
+    </select>
+    <button id="startBtn">Start Beep Loop</button>
+    <button id="stopBtn" disabled>Stop</button>
+  </div>
+  <div class="controls">
+    <span>Tap key: <kbd class="keyName">Space</kbd></span>
+    <button id="keyBtn">Change Key</button>
+    <label for="windowSize">Average over</label>
+    <select id="windowSize">
+      <option value="5">last 5 taps</option>
+      <option value="10" selected>last 10 taps</option>
+      <option value="20">last 20 taps</option>
+      <option value="0">all taps</option>
+    </select>
+  </div>
+  <div class="box">
+    Your Tap Offset: <span id="tapOffset">--</span> ms
+    <div class="sub">Median of <span id="tapWindow">last 10</span> taps</div>
+    <div class="sub">Mean: <span id="tapMean">--</span> ms &middot; Jitter (&plusmn;SD): <span id="tapJitter">--</span> ms</div>
+    <div class="sub">Taps this run: <span id="tapCount">0</span></div>
+  </div>
+
+  <script>
+    let audioCtx;
+    let running = false;
+    let rafId = null;
+    let nextBeatTime = 0;
+    let lastBeatTime = 0;
+    let interval = 60 / 100; // seconds per beat, from the BPM selector
+    let recentBeats = [];    // recently scheduled beat times, for matching taps
+    let pending = [];        // scheduled clicks that may still be playing
+    let latencyTimer = null; // delayed second read of the latencies
+    const offsets = [];      // every tap offset of the current run, in ms
+
+    // Tap key (a KeyboardEvent.code), remembered between visits
+    let tapCode = 'Space';
+    try { tapCode = localStorage.getItem('tapKey') || 'Space'; } catch (_) {}
+    let rebinding = false;
+
+    const bpmSelect = document.getElementById('bpm');
+    const windowSelect = document.getElementById('windowSize');
+    const startBtn = document.getElementById('startBtn');
+    const stopBtn = document.getElementById('stopBtn');
+    const keyBtn = document.getElementById('keyBtn');
+
+    showKey();
+
+    bpmSelect.addEventListener('change', () => {
+      interval = 60 / Number(bpmSelect.value);
+      if (running) {
+        // Apply the new tempo from the next beat on (never in the past)
+        nextBeatTime = Math.max(lastBeatTime + interval, audioCtx.currentTime + 0.05);
+      }
+    });
+
+    windowSelect.addEventListener('change', showOffset);
+
+    keyBtn.addEventListener('click', () => {
+      rebinding = true;
+      keyBtn.textContent = 'Press a key... (Esc cancels)';
+      keyBtn.blur(); // so the next key press isn't taken by the button
+    });
+
+    startBtn.addEventListener('click', async () => {
+      if (running) return;
+      running = true;
+      startBtn.disabled = true;
+      stopBtn.disabled = false;
+      recentBeats = [];
+      pending = [];
+
+      // Every Start gets a fresh AudioContext, so the latencies and sample rate
+      // describe the current output device rather than an earlier one.
+      // Created before any await so it still counts as part of the click.
+      clearTimeout(latencyTimer);
+      if (audioCtx) audioCtx.close().catch(() => {});
+      audioCtx = new AudioContext();
+      clearLatencies();
+      if (audioCtx.state === 'suspended') await audioCtx.resume();
+
+      // Read browser-reported latencies once audio is running. Some browsers
+      // don't expose these, and outputLatency is often 0 until audio is
+      // actually playing, so read again shortly after start.
+      showLatencies();
+      latencyTimer = setTimeout(showLatencies, 1000);
+
+      // Each run starts a fresh measurement
+      offsets.length = 0;
+      showOffset();
+
+      nextBeatTime = audioCtx.currentTime + 0.1;
+      lastBeatTime = nextBeatTime;
+      scheduler();
+    });
+
+    stopBtn.addEventListener('click', stop);
+
+    function stop() {
+      if (!running) return;
+      running = false;
+      cancelAnimationFrame(rafId);
+      // Silence clicks already scheduled in the lookahead window
+      pending.forEach(({ osc, gain }) => {
+        try { osc.stop(); } catch (_) {}
+        gain.disconnect();
+      });
+      pending = [];
+      startBtn.disabled = false;
+      stopBtn.disabled = true;
+    }
+
+    function keyLabel(code) {
+      if (code === 'Space') return 'Space';
+      let m;
+      if ((m = code.match(/^Key(.)$/))) return m[1];
+      if ((m = code.match(/^Digit(.)$/))) return m[1];
+      if ((m = code.match(/^Numpad(.+)$/))) return 'Num ' + m[1];
+      return code;
+    }
+
+    function showKey() {
+      document.querySelectorAll('.keyName').forEach((el) => { el.textContent = keyLabel(tapCode); });
+      keyBtn.textContent = 'Change Key';
+    }
+
+    function formatLatency(seconds) {
+      if (typeof seconds !== 'number') return 'n/a';
+      const samples = Math.round(seconds * audioCtx.sampleRate);
+      return (seconds * 1000).toFixed(1) + ' ms (' + samples + ' samples)';
+    }
+
+    function clearLatencies() {
+      ['base', 'output', 'rate'].forEach((id) => { document.getElementById(id).textContent = 'measuring...'; });
+      document.getElementById('rateRef').textContent = '';
+    }
+
+    function showLatencies() {
+      document.getElementById('base').textContent = formatLatency(audioCtx.baseLatency);
+      document.getElementById('output').textContent = formatLatency(audioCtx.outputLatency);
+      const rate = audioCtx.sampleRate;
+      document.getElementById('rate').textContent = rate + ' Hz';
+      // Web Audio renders in 128-sample blocks; currentTime moves in these steps
+      document.getElementById('rateRef').textContent =
+        '1 sample = ' + (1000 / rate).toFixed(4) + ' ms · 128-sample block = ' +
+        (128000 / rate).toFixed(2) + ' ms';
+    }
+
+    function median(values) {
+      const sorted = [...values].sort((a, b) => a - b);
+      const mid = Math.floor(sorted.length / 2);
+      return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+    }
+
+    function showOffset() {
+      const size = Number(windowSelect.value);
+      document.getElementById('tapWindow').textContent = size ? 'last ' + size : 'all';
+      document.getElementById('tapCount').textContent = offsets.length;
+      const recent = size ? offsets.slice(-size) : offsets;
+      if (recent.length === 0) {
+        document.getElementById('tapOffset').textContent = '--';
+        document.getElementById('tapMean').textContent = '--';
+        document.getElementById('tapJitter').textContent = '--';
+        return;
+      }
+      const mean = recent.reduce((a, b) => a + b, 0) / recent.length;
+      const sd = recent.length > 1
+        ? Math.sqrt(recent.reduce((a, b) => a + (b - mean) ** 2, 0) / (recent.length - 1))
+        : null;
+      document.getElementById('tapOffset').textContent = median(recent).toFixed(1);
+      document.getElementById('tapMean').textContent = mean.toFixed(1);
+      document.getElementById('tapJitter').textContent = sd === null ? '--' : sd.toFixed(1);
+    }
+
+    function scheduler() {
+      if (!running) return;
+      while (nextBeatTime < audioCtx.currentTime + 0.1) {
+        playClick(nextBeatTime);
+        lastBeatTime = nextBeatTime;
+        recentBeats.push(nextBeatTime);
+        if (recentBeats.length > 8) recentBeats.shift();
+        nextBeatTime += interval;
+      }
+      rafId = requestAnimationFrame(scheduler);
+    }
+
+    function playClick(time) {
+      const osc = audioCtx.createOscillator();
+      const gain = audioCtx.createGain();
+      osc.frequency.value = 880;
+      gain.gain.setValueAtTime(0.3, time);
+      gain.gain.exponentialRampToValueAtTime(0.001, time + 0.05);
+      osc.connect(gain);
+      gain.connect(audioCtx.destination);
+      osc.start(time);
+      osc.stop(time + 0.05);
+      const click = { osc, gain };
+      pending.push(click);
+      osc.onended = () => { pending = pending.filter((c) => c !== click); };
+    }
+
+    function recordTap(e) {
+      // When the key was actually pressed, on the audio clock: currentTime minus
+      // how long the event waited before this handler ran.
+      const delay = (performance.now() - e.timeStamp) / 1000;
+      const tapTime = audioCtx.currentTime - (delay > 0 && delay < 0.1 ? delay : 0);
+
+      // Compare against the nearest beat (scheduled or upcoming)
+      let nearestDiff = tapTime - nextBeatTime;
+      for (const beat of recentBeats) {
+        const diff = tapTime - beat;
+        if (Math.abs(diff) < Math.abs(nearestDiff)) nearestDiff = diff;
+      }
+      offsets.push(nearestDiff * 1000);
+      if (offsets.length > 1000) offsets.shift();
+      showOffset();
+    }
+
+    window.addEventListener('keydown', (e) => {
+      if (rebinding) {
+        e.preventDefault();
+        if (e.code && e.code !== 'Escape') {
+          tapCode = e.code;
+          try { localStorage.setItem('tapKey', tapCode); } catch (_) {}
+        }
+        rebinding = false;
+        showKey();
+        return;
+      }
+      if (e.code === tapCode) {
+        // Stop the tap key from scrolling the page or pressing the focused control
+        e.preventDefault();
+        if (running && recentBeats.length && !e.repeat) recordTap(e);
+      }
+    });
+
+    window.addEventListener('keyup', (e) => {
+      if (e.code === tapCode) e.preventDefault();
+    });
+  </script>
+</body>
+</html>
