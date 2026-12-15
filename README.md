@@ -4,7 +4,7 @@ An AI slopped tool that measures your audio latency to calculate what your osu! 
 
 ## Live Tool
 
-[Open the Offset Finder](https://auralisrei.github.io/offset-finder/) 
+[Open the Offset Finder](https://auralisrei.github.io/osu-universal-offset-finder/) 
 
 ### What It Does
 
